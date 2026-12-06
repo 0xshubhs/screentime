@@ -9,8 +9,10 @@ use screentime_core::db::{Db, Result};
 use screentime_core::db::Kind;
 use screentime_core::Rules;
 
-/// Idle time after which usage stops counting (unless media is playing).
+/// Time without input, and without the focused window changing on screen, after which usage
+/// stops counting (unless media is playing).
 pub const IDLE_MS: i64 = 2 * 60 * 1000;
+pub const MAX_WATCH_MS: i64 = 30 * 60 * 1000;
 /// After an unlock, focus changes within this window replace the pickup's first app.
 const PICKUP_GRACE_MS: i64 = 5_000;
 
@@ -197,14 +199,19 @@ impl Tracker {
     }
 
     /// `idle_ms` is the time since the last input event.
-    pub fn on_idle_time(&mut self, db: &Db, _rules: &Rules, now: i64, idle_ms: i64) -> Result<()> {
-        let idle = idle_ms >= IDLE_MS && !self.media_playing();
+    pub fn on_idle_time(&mut self, db: &Db, _rules: &Rules, now: i64, idle_ms: i64, content_idle_ms: Option<i64>) -> Result<()> {
+        let away_ms = match content_idle_ms {
+            Some(content) if !self.idle => idle_ms.min(content.max(idle_ms - MAX_WATCH_MS)),
+            _ => idle_ms,
+        };
+        let idle = away_ms >= IDLE_MS && !self.media_playing();
         if idle == self.idle {
             return Ok(());
         }
         self.idle = idle;
-        // Going idle: the user actually left when input stopped, so back-date the end.
-        let end = if idle { now - idle_ms } else { now };
+        // Going idle: the user actually left when input stopped and the focused window stopped
+        // changing, so back-date the end.
+        let end = if idle { now - away_ms } else { now };
         self.sync(db, now, end)?;
         self.sync_background(db, now, end)
     }
@@ -292,8 +299,8 @@ mod tests {
         t.on_focus(&db, 0, Some("code.desktop".into())).unwrap();
         t.on_focus(&db, 10 * M, Some("slack.desktop".into())).unwrap();
         // Idle detected at 20m after 3m without input: Slack ends at 17m.
-        t.on_idle_time(&db, &rules, 20 * M, 3 * M).unwrap();
-        t.on_idle_time(&db, &rules, 25 * M, 0).unwrap();
+        t.on_idle_time(&db, &rules, 20 * M, 3 * M, None).unwrap();
+        t.on_idle_time(&db, &rules, 25 * M, 0, None).unwrap();
         t.on_lock(&db, 30 * M, true).unwrap();
         t.on_lock(&db, 40 * M, false).unwrap();
         t.shutdown(&db, 45 * M).unwrap();
@@ -343,7 +350,7 @@ mod tests {
         t.on_focus(&db, 0, Some("vlc.desktop".into())).unwrap();
         t.on_media(&db, 0, HashSet::from(["vlc.desktop".to_string()])).unwrap();
         // Watching without touching anything: not idle, because the focused app plays.
-        t.on_idle_time(&db, &rules, 10 * M, 10 * M).unwrap();
+        t.on_idle_time(&db, &rules, 10 * M, 10 * M, None).unwrap();
         assert!(!t.idle);
         // Switch to the browser; VLC keeps playing in the background.
         t.on_focus(&db, 10 * M, Some("brave-browser.desktop".into())).unwrap();
@@ -366,8 +373,8 @@ mod tests {
         t.on_focus(&db, 0, Some("code.desktop".into())).unwrap();
         t.on_screen(&db, 0, HashSet::from(["brave-browser.desktop".to_string()])).unwrap();
         // Input stopped at 10m, noticed at 13m: the other display stops counting at 10m too.
-        t.on_idle_time(&db, &rules, 13 * M, 3 * M).unwrap();
-        t.on_idle_time(&db, &rules, 20 * M, 0).unwrap();
+        t.on_idle_time(&db, &rules, 13 * M, 3 * M, None).unwrap();
+        t.on_idle_time(&db, &rules, 20 * M, 0, None).unwrap();
         t.shutdown(&db, 30 * M).unwrap();
         let bg: Vec<_> = db
             .usage_between(0, i64::MAX)
@@ -380,6 +387,57 @@ mod tests {
     }
 
     #[test]
+    fn busy_focused_window_counts_without_input() {
+        let db = Db::open_in_memory().unwrap();
+        let rules = Rules::builtin();
+        let mut t = Tracker::default();
+        t.on_focus(&db, 0, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
+        t.on_idle_time(&db, &rules, 10 * M, 9 * M, Some(0)).unwrap();
+        assert!(!t.idle);
+        t.on_idle_time(&db, &rules, 20 * M, 19 * M, Some(0)).unwrap();
+        t.on_idle_time(&db, &rules, 21 * M, 20 * M, Some(M)).unwrap();
+        assert!(!t.idle);
+        t.on_idle_time(&db, &rules, 23 * M, 22 * M, Some(3 * M)).unwrap();
+        assert!(t.idle);
+        assert_eq!(rows(&db), vec![(0, 20 * M, false, "org.gnome.Ptyxis.desktop".into(), None)]);
+    }
+
+    #[test]
+    fn busy_window_stops_counting_after_max_watch() {
+        let db = Db::open_in_memory().unwrap();
+        let rules = Rules::builtin();
+        let mut t = Tracker::default();
+        t.on_focus(&db, 0, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
+        t.on_idle_time(&db, &rules, 31 * M, 31 * M, Some(0)).unwrap();
+        assert!(!t.idle);
+        t.on_idle_time(&db, &rules, 33 * M, 33 * M, Some(0)).unwrap();
+        assert!(t.idle);
+        assert_eq!(rows(&db), vec![(0, MAX_WATCH_MS, false, "org.gnome.Ptyxis.desktop".into(), None)]);
+    }
+
+    #[test]
+    fn window_changing_after_idle_does_not_resume() {
+        let db = Db::open_in_memory().unwrap();
+        let rules = Rules::builtin();
+        let mut t = Tracker::default();
+        t.on_focus(&db, 0, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
+        t.on_idle_time(&db, &rules, 5 * M, 4 * M, Some(4 * M)).unwrap();
+        assert!(t.idle);
+        t.on_idle_time(&db, &rules, 6 * M, 5 * M, Some(0)).unwrap();
+        assert!(t.idle);
+        t.on_idle_time(&db, &rules, 7 * M, 0, Some(0)).unwrap();
+        assert!(!t.idle);
+        t.shutdown(&db, 8 * M).unwrap();
+        assert_eq!(
+            rows(&db),
+            vec![
+                (0, M, false, "org.gnome.Ptyxis.desktop".into(), None),
+                (7 * M, 8 * M, false, "org.gnome.Ptyxis.desktop".into(), None),
+            ]
+        );
+    }
+
+    #[test]
     fn browser_sites_and_audible_media() {
         let db = Db::open_in_memory().unwrap();
         let rules = Rules::builtin();
@@ -388,7 +446,7 @@ mod tests {
         t.on_web(&db, 0, "brave", yt).unwrap();
         t.on_focus(&db, 0, Some("brave-browser.desktop".into())).unwrap();
         // Watching a video without touching input still counts.
-        t.on_idle_time(&db, &rules, 10 * M, 10 * M).unwrap();
+        t.on_idle_time(&db, &rules, 10 * M, 10 * M, None).unwrap();
         assert!(!t.idle);
         t.on_web(&db, 12 * M, "brave", WebState { domain: Some("github.com".into()), audible: false }).unwrap();
         t.on_focus(&db, 20 * M, Some("code.desktop".into())).unwrap();

@@ -87,6 +87,11 @@ Rules:
   domain, so the UI can show "Apps" and "Websites" tabs like Screen Time without double
   counting the total (totals are computed from `app` rows only).
 - Media exception: if the focused tab is audible (video), idle does not stop the clock.
+- Watching exception: while the focused window keeps redrawing (at least 4 frames within a
+  second, which a blinking cursor never reaches), no input does not stop the clock, for up to
+  30 minutes after the last input. When it stops, the end is back-dated to the last input or
+  the last change, whichever is later. A window that starts changing after the clock stopped
+  does not restart it; only input does.
 - Background use (`kind = 'background'`): an app playing media (MPRIS), or the top window on
   another display while the user is active, counts toward that app even unfocused. Totals use
   the union of intervals, so a minute is counted once.

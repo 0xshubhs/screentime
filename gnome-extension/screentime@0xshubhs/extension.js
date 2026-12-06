@@ -1,50 +1,57 @@
 // Exposes the focused window's app over D-Bus so screentimed can track it on Wayland,
 // where ordinary clients cannot query focus.
-import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const IFACE = `
-<node>
-  <interface name="dev.zeroxshubhs.Screentime.Shell">
-    <method name="GetFocused">
-      <arg type="s" direction="out" name="app_id"/>
-      <arg type="s" direction="out" name="title"/>
-    </method>
-    <method name="GetOnScreen">
-      <arg type="as" direction="out" name="app_ids"/>
-    </method>
-    <signal name="FocusChanged">
-      <arg type="s" name="app_id"/>
-      <arg type="s" name="title"/>
-    </signal>
-  </interface>
-</node>`;
+import {Changes} from './changes.js';
+import {Service} from './service.js';
 
 export default class ScreentimeExtension extends Extension {
     enable() {
         this._tracker = Shell.WindowTracker.get_default();
-        this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
-        this._dbus.export(Gio.DBus.session, '/dev/zeroxshubhs/Screentime');
-        this._focusId = global.display.connect('notify::focus-window', () => this._emit());
+        this._changes = new Changes();
+        this._actor = null;
+        this._service = new Service({
+            focused: () => this._focused(),
+            onScreen: () => this._onScreen(),
+            contentIdletime: () => this._changes.idleMs(GLib.get_monotonic_time()),
+        });
+        this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
+        this._watch(global.display.focus_window);
     }
 
     disable() {
         global.display.disconnect(this._focusId);
-        this._dbus.unexport();
-        this._dbus = null;
+        this._watch(null);
+        this._service.unexport();
+        this._service = null;
+        this._changes = null;
         this._tracker = null;
     }
 
-    GetFocused() {
-        return this._focused();
+    _onFocusChanged() {
+        this._watch(global.display.focus_window);
+        this._service.emitFocusChanged();
+    }
+
+    _watch(win) {
+        const actor = win?.get_compositor_private() ?? null;
+        if (actor === this._actor)
+            return;
+        this._actor?.disconnectObject(this);
+        this._actor = actor;
+        this._changes.reset();
+        actor?.connectObject(
+            'damaged', () => this._changes.frame(GLib.get_monotonic_time()),
+            'destroy', () => (this._actor = null),
+            this);
     }
 
     // The top window on each display other than the one holding focus: what the user sees
     // there while working on the focused display.
-    GetOnScreen() {
+    _onScreen() {
         const focus = global.display.focus_window;
         const focusMonitor = focus ? focus.get_monitor() : -1;
         const workspace = global.workspace_manager.get_active_workspace();
@@ -63,7 +70,7 @@ export default class ScreentimeExtension extends Extension {
                 continue;
             top.set(monitor, this._appId(win));
         }
-        return [[...new Set(top.values())].filter(id => id)];
+        return [...new Set(top.values())].filter(id => id);
     }
 
     _focused() {
@@ -81,10 +88,5 @@ export default class ScreentimeExtension extends Extension {
         return app && !app.is_window_backed()
             ? app.get_id()
             : win.get_wm_class() ? `wm:${win.get_wm_class()}` : '';
-    }
-
-    _emit() {
-        const [appId, title] = this._focused();
-        this._dbus.emit_signal('FocusChanged', new GLib.Variant('(ss)', [appId, title]));
     }
 }

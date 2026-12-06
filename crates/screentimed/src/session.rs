@@ -10,7 +10,7 @@ use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
-use crate::{now_ms, Shared};
+use crate::{now_ms, tracker, Shared};
 
 async fn proxy<'a>(conn: &Connection, dest: &'a str, path: &'a str, iface: &'a str) -> zbus::Result<Proxy<'a>> {
     zbus::proxy::Builder::new(conn)
@@ -53,20 +53,16 @@ pub async fn focus(shared: Arc<Shared>, conn: Connection) -> zbus::Result<()> {
 pub async fn on_screen(shared: Arc<Shared>, conn: Connection) -> zbus::Result<()> {
     let shell = proxy(&conn, "org.gnome.Shell", "/dev/zeroxshubhs/Screentime", "dev.zeroxshubhs.Screentime.Shell").await?;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
-    let mut warned = false;
+    let mut last_err = String::new();
     loop {
         tick.tick().await;
         let apps = match shell.call::<_, _, Vec<String>>("GetOnScreen", &()).await {
             Ok(apps) => {
-                warned = false;
+                last_err.clear();
                 apps
             }
             Err(e) => {
-                // An older extension (until the next login loads the new one) lacks the method.
-                if !warned {
-                    eprintln!("on_screen: {e}");
-                    warned = true;
-                }
+                log_new_error("on_screen", &mut last_err, &e);
                 Vec::new()
             }
         };
@@ -74,17 +70,43 @@ pub async fn on_screen(shared: Arc<Shared>, conn: Connection) -> zbus::Result<()
     }
 }
 
+fn log_new_error(task: &str, last: &mut String, e: &zbus::Error) {
+    let msg = e.to_string();
+    if msg != *last {
+        eprintln!("{task}: {msg}");
+        *last = msg;
+    }
+}
+
 pub async fn idle(shared: Arc<Shared>, conn: Connection) -> zbus::Result<()> {
     let mon = proxy(&conn, "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", "org.gnome.Mutter.IdleMonitor").await?;
+    let shell = proxy(&conn, "org.gnome.Shell", "/dev/zeroxshubhs/Screentime", "dev.zeroxshubhs.Screentime.Shell").await?;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut last_err = String::new();
     loop {
         tick.tick().await;
-        match mon.call::<_, _, u64>("GetIdletime", &()).await {
-            Ok(ms) => {
-                shared.with(|db, t, rules| t.on_idle_time(db, rules, now_ms(), ms as i64));
+        let idle_ms = match mon.call::<_, _, u64>("GetIdletime", &()).await {
+            Ok(ms) => ms as i64,
+            Err(e) => {
+                eprintln!("idle: {e}");
+                continue;
             }
-            Err(e) => eprintln!("idle: {e}"),
-        }
+        };
+        let content_idle_ms = if idle_ms < tracker::IDLE_MS {
+            None
+        } else {
+            match shell.call::<_, _, u64>("GetContentIdletime", &()).await {
+                Ok(ms) => {
+                    last_err.clear();
+                    i64::try_from(ms).ok()
+                }
+                Err(e) => {
+                    log_new_error("content idle", &mut last_err, &e);
+                    None
+                }
+            }
+        };
+        shared.with(|db, t, rules| t.on_idle_time(db, rules, now_ms(), idle_ms, content_idle_ms));
     }
 }
 
