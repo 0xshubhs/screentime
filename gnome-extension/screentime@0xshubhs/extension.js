@@ -1,52 +1,23 @@
 // Exposes the focused window's app over D-Bus so screentimed can track it on Wayland,
 // where ordinary clients cannot query focus.
-import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {Changes} from './changes.js';
 import {Service} from './service.js';
 
 export default class ScreentimeExtension extends Extension {
     enable() {
         this._tracker = Shell.WindowTracker.get_default();
-        this._changes = new Changes();
-        this._actor = null;
-        this._service = new Service({
-            focused: () => this._focused(),
-            onScreen: () => this._onScreen(),
-            contentIdletime: () => this._changes.idleMs(GLib.get_monotonic_time()),
-        });
-        this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
-        this._watch(global.display.focus_window);
+        this._service = new Service({focused: () => this._focused(), onScreen: () => this._onScreen()});
+        this._focusId = global.display.connect('notify::focus-window', () => this._service.emitFocusChanged());
     }
 
     disable() {
         global.display.disconnect(this._focusId);
-        this._watch(null);
         this._service.unexport();
         this._service = null;
-        this._changes = null;
         this._tracker = null;
-    }
-
-    _onFocusChanged() {
-        this._watch(global.display.focus_window);
-        this._service.emitFocusChanged();
-    }
-
-    _watch(win) {
-        const actor = win?.get_compositor_private() ?? null;
-        if (actor === this._actor)
-            return;
-        this._actor?.disconnectObject(this);
-        this._actor = actor;
-        this._changes.reset();
-        actor?.connectObject(
-            'damaged', () => this._changes.frame(GLib.get_monotonic_time()),
-            'destroy', () => (this._actor = null),
-            this);
     }
 
     // The top window on each display other than the one holding focus: what the user sees

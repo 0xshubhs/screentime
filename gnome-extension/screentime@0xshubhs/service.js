@@ -13,9 +13,6 @@ const IFACE = `
     <method name="GetOnScreen">
       <arg type="as" direction="out" name="app_ids"/>
     </method>
-    <method name="GetContentIdletime">
-      <arg type="t" direction="out" name="ms"/>
-    </method>
     <signal name="FocusChanged">
       <arg type="s" name="app_id"/>
       <arg type="s" name="title"/>
@@ -40,10 +37,6 @@ export class Service {
 
     GetOnScreen() {
         return this._source.onScreen();
-    }
-
-    GetContentIdletime() {
-        return this._source.contentIdletime();
     }
 
     emitFocusChanged() {

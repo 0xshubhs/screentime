@@ -237,7 +237,7 @@ function render() {
     }, [])
     .sort((a, b) => b.ms - a.ms);
 
-  const now = current && s.focus && !s.idle && !s.locked ? `<span class="live"><i></i>Now: ${esc(s.focus)}${s.domain ? ` · ${esc(s.domain)}` : ""}</span>` : "";
+  const now = current && s.focus && !s.locked ? `<span class="live"><i></i>Now: ${esc(s.focus)}${s.domain ? ` · ${esc(s.domain)}` : ""}</span>` : "";
 
   const before = captureBars(app);
   app.innerHTML = `

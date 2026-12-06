@@ -77,8 +77,8 @@ async fn report_handler(State(s): State<Arc<Shared>>, Query(q): Query<ReportQuer
 }
 
 async fn status(State(s): State<Arc<Shared>>) -> Response {
-    let (focus, domain, idle, locked, paused) = s
-        .with(|_, t, _| Ok((t.focus.clone(), t.current_domain().map(str::to_string), t.idle, t.locked, t.paused)))
+    let (focus, domain, locked, paused) = s
+        .with(|_, t, _| Ok((t.focus.clone(), t.current_domain().map(str::to_string), t.locked, t.paused)))
         .unwrap_or_default();
     let web_ms = s.web_seen_ms.load(Ordering::Relaxed);
     Json(serde_json::json!({
@@ -88,7 +88,6 @@ async fn status(State(s): State<Arc<Shared>>) -> Response {
         "browser_extension": web_ms > 0 && now_ms() - web_ms < 10 * 60_000,
         "focus": focus.map(|f| s.apps.read().unwrap().info(&f).name),
         "domain": domain,
-        "idle": idle,
         "locked": locked,
         "paused": paused,
     }))
@@ -118,8 +117,6 @@ async fn icon(State(s): State<Arc<Shared>>, Query(q): Query<IconQuery>) -> Respo
 struct WebReport {
     browser: String,
     domain: Option<String>,
-    #[serde(default)]
-    audible: bool,
 }
 
 /// Active tab reports from the browser extension. The custom header cannot be sent by a
@@ -133,7 +130,7 @@ async fn web(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(w): Json<Web
         .map(|d| d.trim().trim_start_matches("www.").to_ascii_lowercase())
         .filter(|d| !d.is_empty() && d.len() < 256);
     s.web_seen_ms.store(now_ms(), Ordering::Relaxed);
-    let state = WebState { domain, audible: w.audible };
+    let state = WebState { domain };
     s.with(|db, t, _| t.on_web(db, now_ms(), &w.browser, state));
     StatusCode::NO_CONTENT
 }

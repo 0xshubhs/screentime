@@ -84,7 +84,6 @@ export interface Status {
   browser_extension: boolean;
   focus: string | null;
   domain: string | null;
-  idle: boolean;
   locked: boolean;
 }
 

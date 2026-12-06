@@ -28,8 +28,7 @@ Options:
 2. wlroots `foreign-toplevel` protocol: works on Sway/Hyprland, not GNOME. Future backend.
 3. X11 `_NET_ACTIVE_WINDOW`: fallback backend for X11 sessions.
 
-Idle and lock come from public D-Bus APIs that need no extension:
-- `org.gnome.Mutter.IdleMonitor` (idle time, add watches)
+Lock comes from a public D-Bus API that needs no extension:
 - `org.gnome.ScreenSaver` `ActiveChanged` (lock / unlock, used for pickups)
 
 ## 3. Architecture
@@ -44,7 +43,7 @@ Idle and lock come from public D-Bus APIs that need no extension:
              v                                   v
         +------------------------------------------------+
         | screentimed (Rust, systemd --user service)     |
-        |  - merges focus + idle + lock + web streams    |
+        |  - merges focus + lock + web streams           |
         |  - closes/opens usage intervals                |
         |  - categorises (rules.toml)                    |
         |  - writes SQLite (~/.local/share/screentime)   |
@@ -82,18 +81,13 @@ net_iface(slot_ms, iface, kind, rx, tx)
 ```
 
 Rules:
-- An interval closes on focus change, idle > 2 min (configurable), lock, suspend or shutdown.
+- An interval closes on focus change, lock, suspend or shutdown. There is no idle timeout: an app
+  on screen counts whether or not it is being touched. The desktop (nothing focused) does not count.
 - Browser time is stored twice on purpose: once as the browser app, and as `web` rows for the
   domain, so the UI can show "Apps" and "Websites" tabs like Screen Time without double
   counting the total (totals are computed from `app` rows only).
-- Media exception: if the focused tab is audible (video), idle does not stop the clock.
-- Watching exception: while the focused window keeps redrawing (at least 4 frames within a
-  second, which a blinking cursor never reaches), no input does not stop the clock, for up to
-  30 minutes after the last input. When it stops, the end is back-dated to the last input or
-  the last change, whichever is later. A window that starts changing after the clock stopped
-  does not restart it; only input does.
 - Background use (`kind = 'background'`): an app playing media (MPRIS), or the top window on
-  another display while the user is active, counts toward that app even unfocused. Totals use
+  another display, counts toward that app even unfocused. Totals use
   the union of intervals, so a minute is counted once.
 - Category is computed from the rules when reports are built, so editing rules re-categorises
   history immediately.

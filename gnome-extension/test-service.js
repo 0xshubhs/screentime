@@ -2,17 +2,10 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 
-import {Changes, NEVER} from './screentime@0xshubhs/changes.js';
 import {PATH, Service} from './screentime@0xshubhs/service.js';
 
 const bus = Gio.DBus.session;
-const changes = new Changes();
-let clockUs = 0;
-const source = {
-    focused: () => ['code.desktop', 'main.rs'],
-    onScreen: () => [],
-    contentIdletime: () => changes.idleMs(clockUs),
-};
+const source = {focused: () => ['code.desktop', 'main.rs'], onScreen: () => []};
 const service = new Service(source, bus);
 
 function call(method) {
@@ -42,18 +35,6 @@ async function main() {
     await expect('GetOnScreen', '(as)', [[]]);
     source.onScreen = () => ['brave-browser.desktop', 'vlc.desktop'];
     await expect('GetOnScreen', '(as)', [['brave-browser.desktop', 'vlc.desktop']]);
-
-    await expect('GetContentIdletime', '(t)', [NEVER]);
-    for (let t = 0; t < 10e6; t += 500e3)
-        changes.frame(t);
-    clockUs = 10e6;
-    await expect('GetContentIdletime', '(t)', [NEVER]);
-    for (let t = 20e6; t < 22e6; t += 100e3)
-        changes.frame(t);
-    clockUs = 25e6;
-    await expect('GetContentIdletime', '(t)', [3100]);
-    changes.reset();
-    await expect('GetContentIdletime', '(t)', [NEVER]);
 }
 
 const loop = new GLib.MainLoop(null, false);

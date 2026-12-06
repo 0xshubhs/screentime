@@ -1,4 +1,4 @@
-//! The usage state machine. Inputs (focus, idle, lock, sleep, browser tab) come in as events;
+//! The usage state machine. Inputs (focus, lock, sleep, browser tab) come in as events;
 //! the tracker keeps at most one open `app` row and one open `web` row and closes or opens
 //! them whenever the "what is the user doing right now" answer changes.
 
@@ -7,12 +7,7 @@ use std::collections::{HashMap, HashSet};
 use screentime_core::db::{Db, Result};
 #[cfg(test)]
 use screentime_core::db::Kind;
-use screentime_core::Rules;
 
-/// Time without input, and without the focused window changing on screen, after which usage
-/// stops counting (unless media is playing).
-pub const IDLE_MS: i64 = 2 * 60 * 1000;
-pub const MAX_WATCH_MS: i64 = 30 * 60 * 1000;
 /// After an unlock, focus changes within this window replace the pickup's first app.
 const PICKUP_GRACE_MS: i64 = 5_000;
 
@@ -33,7 +28,6 @@ const BROWSERS: &[(&str, &str)] = &[
 #[derive(Debug, Clone, Default)]
 pub struct WebState {
     pub domain: Option<String>,
-    pub audible: bool,
 }
 
 #[derive(Debug)]
@@ -52,7 +46,6 @@ struct PendingPickup {
 #[derive(Debug, Default)]
 pub struct Tracker {
     pub focus: Option<String>,
-    pub idle: bool,
     pub locked: bool,
     pub sleeping: bool,
     /// Set from the tray or dashboard; nothing is recorded while paused.
@@ -76,7 +69,7 @@ pub fn browser_family(app_id: &str) -> Option<&'static str> {
 
 impl Tracker {
     pub fn is_active(&self) -> bool {
-        !self.idle && !self.locked && !self.sleeping && !self.paused && self.focus.is_some()
+        !self.locked && !self.sleeping && !self.paused && self.focus.is_some()
     }
 
     fn current_web(&self) -> Option<&WebState> {
@@ -88,24 +81,13 @@ impl Tracker {
         self.current_web()?.domain.as_deref()
     }
 
-    /// Media keeps the clock running while the user is not touching the keyboard.
-    /// The focused app is playing audio/video, so no input does not mean the user left.
-    fn media_playing(&self) -> bool {
-        self.current_web().is_some_and(|w| w.audible) || self.focus.as_ref().is_some_and(|f| self.playing.contains(f))
-    }
-
-    /// Apps in use without focus. Playback counts while the screen is on (not locked, asleep
-    /// or paused); a window on another display counts only while the user is also active.
+    /// Apps in use without focus, playing media or on top on another display, while the screen
+    /// is on (not locked, asleep or paused).
     fn background_apps(&self) -> HashSet<String> {
-        let screen_on = !self.locked && !self.sleeping && !self.paused;
-        let mut apps = HashSet::new();
-        if screen_on {
-            apps.extend(self.playing.iter().cloned());
-            if !self.idle {
-                apps.extend(self.on_screen.iter().cloned());
-            }
+        if self.locked || self.sleeping || self.paused {
+            return HashSet::new();
         }
-        apps
+        self.playing.iter().chain(&self.on_screen).cloned().collect()
     }
 
     /// Keeps one open `background` row per app in `background_apps`. Rows that stop are
@@ -198,24 +180,6 @@ impl Tracker {
         self.sync(db, now, now)
     }
 
-    /// `idle_ms` is the time since the last input event.
-    pub fn on_idle_time(&mut self, db: &Db, _rules: &Rules, now: i64, idle_ms: i64, content_idle_ms: Option<i64>) -> Result<()> {
-        let away_ms = match content_idle_ms {
-            Some(content) if !self.idle => idle_ms.min(content.max(idle_ms - MAX_WATCH_MS)),
-            _ => idle_ms,
-        };
-        let idle = away_ms >= IDLE_MS && !self.media_playing();
-        if idle == self.idle {
-            return Ok(());
-        }
-        self.idle = idle;
-        // Going idle: the user actually left when input stopped and the focused window stopped
-        // changing, so back-date the end.
-        let end = if idle { now - away_ms } else { now };
-        self.sync(db, now, end)?;
-        self.sync_background(db, now, end)
-    }
-
     pub fn on_lock(&mut self, db: &Db, now: i64, locked: bool) -> Result<()> {
         if locked == self.locked {
             return Ok(());
@@ -226,7 +190,6 @@ impl Tracker {
             // With nothing focused, the next focused app is the first one, however late.
             let deadline = self.focus.is_some().then_some(now + PICKUP_GRACE_MS);
             self.pickup = Some(PendingPickup { id, deadline });
-            self.idle = false;
         }
         self.sync(db, now, now)?;
         self.sync_background(db, now, now)
@@ -240,9 +203,6 @@ impl Tracker {
 
     pub fn on_sleep(&mut self, db: &Db, now: i64, sleeping: bool) -> Result<()> {
         self.sleeping = sleeping;
-        if !sleeping {
-            self.idle = false;
-        }
         self.sync(db, now, now)?;
         self.sync_background(db, now, now)
     }
@@ -291,30 +251,54 @@ mod tests {
             .collect()
     }
 
+    fn background(db: &Db) -> Vec<(i64, i64, String)> {
+        db.usage_between(0, i64::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == Kind::Background)
+            .map(|r| (r.start_ms, r.end_ms, r.app_id))
+            .collect()
+    }
+
     #[test]
-    fn focus_idle_lock_cycle() {
+    fn focus_counts_without_input_until_lock() {
         let db = Db::open_in_memory().unwrap();
-        let rules = Rules::builtin();
         let mut t = Tracker::default();
         t.on_focus(&db, 0, Some("code.desktop".into())).unwrap();
         t.on_focus(&db, 10 * M, Some("slack.desktop".into())).unwrap();
-        // Idle detected at 20m after 3m without input: Slack ends at 17m.
-        t.on_idle_time(&db, &rules, 20 * M, 3 * M, None).unwrap();
-        t.on_idle_time(&db, &rules, 25 * M, 0, None).unwrap();
-        t.on_lock(&db, 30 * M, true).unwrap();
-        t.on_lock(&db, 40 * M, false).unwrap();
-        t.shutdown(&db, 45 * M).unwrap();
+        t.on_lock(&db, 3 * 60 * M, true).unwrap();
+        t.on_lock(&db, 4 * 60 * M, false).unwrap();
+        t.shutdown(&db, 4 * 60 * M + 5 * M).unwrap();
         assert_eq!(
             rows(&db),
             vec![
                 (0, 10 * M, false, "code.desktop".into(), None),
-                (10 * M, 17 * M, false, "slack.desktop".into(), None),
-                (25 * M, 30 * M, false, "slack.desktop".into(), None),
-                (40 * M, 45 * M, false, "slack.desktop".into(), None),
+                (10 * M, 3 * 60 * M, false, "slack.desktop".into(), None),
+                (4 * 60 * M, 4 * 60 * M + 5 * M, false, "slack.desktop".into(), None),
             ]
         );
         let p = db.pickups_between(0, i64::MAX).unwrap();
-        assert_eq!(p, vec![(40 * M, "unlock".into(), Some("slack.desktop".into()))]);
+        assert_eq!(p, vec![(4 * 60 * M, "unlock".into(), Some("slack.desktop".into()))]);
+    }
+
+    #[test]
+    fn desktop_does_not_count() {
+        let db = Db::open_in_memory().unwrap();
+        let mut t = Tracker::default();
+        t.on_focus(&db, 0, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
+        t.on_focus(&db, 5 * M, Some(String::new())).unwrap();
+        t.on_focus(&db, 8 * M, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
+        t.on_sleep(&db, 20 * M, true).unwrap();
+        t.on_sleep(&db, 30 * M, false).unwrap();
+        t.shutdown(&db, 31 * M).unwrap();
+        assert_eq!(
+            rows(&db),
+            vec![
+                (0, 5 * M, false, "org.gnome.Ptyxis.desktop".into(), None),
+                (8 * M, 20 * M, false, "org.gnome.Ptyxis.desktop".into(), None),
+                (30 * M, 31 * M, false, "org.gnome.Ptyxis.desktop".into(), None),
+            ]
+        );
     }
 
     #[test]
@@ -336,7 +320,6 @@ mod tests {
         let mut t = Tracker::default();
         t.on_login(&db, 0).unwrap();
         t.on_focus(&db, 5 * M, Some("code.desktop".into())).unwrap();
-        // Restarting the daemon must not add a second login pickup.
         Tracker::default().on_login(&db, 0).unwrap();
         let p = db.pickups_between(0, i64::MAX).unwrap();
         assert_eq!(p, vec![(0, "login".into(), Some("code.desktop".into()))]);
@@ -345,110 +328,39 @@ mod tests {
     #[test]
     fn media_plays_in_background_until_lock() {
         let db = Db::open_in_memory().unwrap();
-        let rules = Rules::builtin();
         let mut t = Tracker::default();
         t.on_focus(&db, 0, Some("vlc.desktop".into())).unwrap();
         t.on_media(&db, 0, HashSet::from(["vlc.desktop".to_string()])).unwrap();
-        // Watching without touching anything: not idle, because the focused app plays.
-        t.on_idle_time(&db, &rules, 10 * M, 10 * M, None).unwrap();
-        assert!(!t.idle);
-        // Switch to the browser; VLC keeps playing in the background.
         t.on_focus(&db, 10 * M, Some("brave-browser.desktop".into())).unwrap();
         t.on_lock(&db, 36 * M, true).unwrap();
-        let media: Vec<_> = db.usage_between(0, i64::MAX).unwrap().into_iter().filter(|r| r.kind == Kind::Background).collect();
-        assert_eq!(media.len(), 1);
-        assert_eq!((media[0].start_ms, media[0].end_ms), (0, 36 * M));
-        // Unlocking while still playing resumes it.
+        assert_eq!(background(&db), vec![(0, 36 * M, "vlc.desktop".into())]);
         t.on_lock(&db, 40 * M, false).unwrap();
         t.shutdown(&db, 41 * M).unwrap();
-        let media = db.usage_between(0, i64::MAX).unwrap().into_iter().filter(|r| r.kind == Kind::Background).count();
-        assert_eq!(media, 2);
+        assert_eq!(background(&db).len(), 2);
     }
 
     #[test]
-    fn other_display_counts_while_active() {
+    fn other_display_counts_until_lock() {
         let db = Db::open_in_memory().unwrap();
-        let rules = Rules::builtin();
         let mut t = Tracker::default();
         t.on_focus(&db, 0, Some("code.desktop".into())).unwrap();
         t.on_screen(&db, 0, HashSet::from(["brave-browser.desktop".to_string()])).unwrap();
-        // Input stopped at 10m, noticed at 13m: the other display stops counting at 10m too.
-        t.on_idle_time(&db, &rules, 13 * M, 3 * M, None).unwrap();
-        t.on_idle_time(&db, &rules, 20 * M, 0, None).unwrap();
-        t.shutdown(&db, 30 * M).unwrap();
-        let bg: Vec<_> = db
-            .usage_between(0, i64::MAX)
-            .unwrap()
-            .into_iter()
-            .filter(|r| r.kind == Kind::Background)
-            .map(|r| (r.start_ms, r.end_ms))
-            .collect();
-        assert_eq!(bg, vec![(0, 10 * M), (20 * M, 30 * M)]);
-    }
-
-    #[test]
-    fn busy_focused_window_counts_without_input() {
-        let db = Db::open_in_memory().unwrap();
-        let rules = Rules::builtin();
-        let mut t = Tracker::default();
-        t.on_focus(&db, 0, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
-        t.on_idle_time(&db, &rules, 10 * M, 9 * M, Some(0)).unwrap();
-        assert!(!t.idle);
-        t.on_idle_time(&db, &rules, 20 * M, 19 * M, Some(0)).unwrap();
-        t.on_idle_time(&db, &rules, 21 * M, 20 * M, Some(M)).unwrap();
-        assert!(!t.idle);
-        t.on_idle_time(&db, &rules, 23 * M, 22 * M, Some(3 * M)).unwrap();
-        assert!(t.idle);
-        assert_eq!(rows(&db), vec![(0, 20 * M, false, "org.gnome.Ptyxis.desktop".into(), None)]);
-    }
-
-    #[test]
-    fn busy_window_stops_counting_after_max_watch() {
-        let db = Db::open_in_memory().unwrap();
-        let rules = Rules::builtin();
-        let mut t = Tracker::default();
-        t.on_focus(&db, 0, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
-        t.on_idle_time(&db, &rules, 31 * M, 31 * M, Some(0)).unwrap();
-        assert!(!t.idle);
-        t.on_idle_time(&db, &rules, 33 * M, 33 * M, Some(0)).unwrap();
-        assert!(t.idle);
-        assert_eq!(rows(&db), vec![(0, MAX_WATCH_MS, false, "org.gnome.Ptyxis.desktop".into(), None)]);
-    }
-
-    #[test]
-    fn window_changing_after_idle_does_not_resume() {
-        let db = Db::open_in_memory().unwrap();
-        let rules = Rules::builtin();
-        let mut t = Tracker::default();
-        t.on_focus(&db, 0, Some("org.gnome.Ptyxis.desktop".into())).unwrap();
-        t.on_idle_time(&db, &rules, 5 * M, 4 * M, Some(4 * M)).unwrap();
-        assert!(t.idle);
-        t.on_idle_time(&db, &rules, 6 * M, 5 * M, Some(0)).unwrap();
-        assert!(t.idle);
-        t.on_idle_time(&db, &rules, 7 * M, 0, Some(0)).unwrap();
-        assert!(!t.idle);
-        t.shutdown(&db, 8 * M).unwrap();
+        t.on_lock(&db, 30 * M, true).unwrap();
+        t.on_lock(&db, 40 * M, false).unwrap();
+        t.shutdown(&db, 50 * M).unwrap();
         assert_eq!(
-            rows(&db),
-            vec![
-                (0, M, false, "org.gnome.Ptyxis.desktop".into(), None),
-                (7 * M, 8 * M, false, "org.gnome.Ptyxis.desktop".into(), None),
-            ]
+            background(&db),
+            vec![(0, 30 * M, "brave-browser.desktop".into()), (40 * M, 50 * M, "brave-browser.desktop".into())]
         );
     }
 
     #[test]
-    fn browser_sites_and_audible_media() {
+    fn browser_sites() {
         let db = Db::open_in_memory().unwrap();
-        let rules = Rules::builtin();
         let mut t = Tracker::default();
-        let yt = WebState { domain: Some("youtube.com".into()), audible: true };
-        t.on_web(&db, 0, "brave", yt).unwrap();
+        t.on_web(&db, 0, "brave", WebState { domain: Some("youtube.com".into()) }).unwrap();
         t.on_focus(&db, 0, Some("brave-browser.desktop".into())).unwrap();
-        // Watching a video without touching input still counts.
-        t.on_idle_time(&db, &rules, 10 * M, 10 * M, None).unwrap();
-        assert!(!t.idle);
-        t.on_web(&db, 12 * M, "brave", WebState { domain: Some("github.com".into()), audible: false }).unwrap();
+        t.on_web(&db, 12 * M, "brave", WebState { domain: Some("github.com".into()) }).unwrap();
         t.on_focus(&db, 20 * M, Some("code.desktop".into())).unwrap();
         let r = rows(&db);
         assert!(r.contains(&(0, 20 * M, false, "brave-browser.desktop".into(), None)));

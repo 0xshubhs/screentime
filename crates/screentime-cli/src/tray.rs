@@ -21,8 +21,6 @@ pub struct Status {
     pub paused: bool,
     pub extension: bool,
     pub focus: Option<String>,
-    #[serde(default)]
-    pub idle: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,7 +118,7 @@ impl Tray for ScreenTray {
         }
         if !s.extension && s.tracking {
             items.push(info("GNOME extension not active: apps are not tracked".into()));
-        } else if let Some(f) = s.focus.as_ref().filter(|_| !s.paused && !s.idle) {
+        } else if let Some(f) = s.focus.as_ref().filter(|_| !s.paused) {
             items.push(info(format!("Now: {f}")));
         }
 
